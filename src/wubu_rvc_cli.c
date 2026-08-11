@@ -43,7 +43,6 @@
 #include <immintrin.h>
 #include <dirent.h>
 #include "wubu_postproc.h"
-#include "wubu_harmony.h"
 #include "wubu_consonant.h"
 #include "wubu_breath.h"
 
@@ -189,9 +188,8 @@ static float *upsample_frames(const float *in, int T, int dim, int *T2_out) {
  * count so N workers share the cores. */
 typedef struct {
     const float *pcm16; int n16;
-    const int *f0_coarse; const float *nsff0; int n_f0;
-    const float *harmony_f0; const float *harmony_gain; int n_harmony;
-    const float *uv_mask; int n_uv;
+        const int *f0_coarse; const float *nsff0; int n_f0;
+        const float *uv_mask; int n_uv;
     const float *breath_gain; int n_breath;
     const WuBuHubert *hb; int rvc_ver; int content_dim;
     WuBuRVCModel *model; int speaker_id; float noise_scale; int use_snake;
@@ -296,12 +294,6 @@ static void *chunk_worker(void *arg) {
                                                 ctx->nsff0 + f0_start,
                                                 ctx->speaker_id, ctx->noise_scale,
                                                 aout, max_a, ctx->use_snake,
-                                                (ctx->harmony_f0 && ctx->harmony_gain &&
-                                                 f0_start < ctx->n_harmony)
-                                                    ? ctx->harmony_f0 + f0_start : NULL,
-                                                (ctx->harmony_f0 && ctx->harmony_gain &&
-                                                 f0_start < ctx->n_harmony)
-                                                    ? ctx->harmony_gain + f0_start : NULL,
                                                 (ctx->uv_mask && f0_start < ctx->n_uv)
                                                     ? ctx->uv_mask + f0_start : NULL,
                                                 (ctx->breath_gain && f0_start < ctx->n_breath)
@@ -318,12 +310,6 @@ static void *chunk_worker(void *arg) {
                                              ctx->nsff0 + f0_start,
                                              ctx->speaker_id, ctx->noise_scale,
                                              aout, max_a, ctx->use_snake,
-                                             (ctx->harmony_f0 && ctx->harmony_gain &&
-                                              f0_start < ctx->n_harmony)
-                                                 ? ctx->harmony_f0 + f0_start : NULL,
-                                             (ctx->harmony_f0 && ctx->harmony_gain &&
-                                              f0_start < ctx->n_harmony)
-                                                 ? ctx->harmony_gain + f0_start : NULL,
                                              (ctx->uv_mask && f0_start < ctx->n_uv)
                                                  ? ctx->uv_mask + f0_start : NULL,
                                              (ctx->breath_gain && f0_start < ctx->n_breath)
@@ -364,7 +350,6 @@ int main(int argc, char **argv) {
                 "         --snake       : use Snake activation (BigVGAN: x + (1/a)sin^2(a*x))\n"
                 "         --formant R   : formant shift ratio (1.0=none, <1=male, >1=female)\n"
                 "         --f0smooth S  : F0 contour smoothing strength (0.0-1.0)\n"
-                "         --harmony 0/1 : harmony detection + sine injection (default 1)\n"
                 "         --vibrato 0/1 : jitter/shimmer added-vibrato injection (default 1; 0 = raw timbre)\n"
                 "         --f0ref DIR   : use reference f0 (nsff0_raw.bin + f0_coarse.bin)\n"
                 "         --chunk F     : chunked inference window in seconds (default 3.0)\n"
@@ -408,7 +393,6 @@ int main(int argc, char **argv) {
     float index_rate = 0.78f; /* --index-rate R: FAISS retrieval blend (RVC default 0.78) */
     int auto_index_rate = 0;  /* --auto-index-rate: auto-detect blend from index quality */
     float protect = 0.33f;    /* --protect P: voiceless-consonant protection (RVC default 0.33) */
-    int harmony = 1;          /* --harmony 0/1: dual-fundamental detection + sine injection */
     int consonant_uv = 1;     /* --consonant 0/1: spectral-flatness uv mask (noise excitation on unvoiced) */
     int breath = 1;           /* --breath 0/1: breath-existence detection + noise gate/inject */
     float breath_gain_scale = 1.0f; /* --breath-gain: multiplier for breath noise injection */
@@ -485,9 +469,6 @@ int main(int argc, char **argv) {
             protect = (float)atof(argv[a + 1]);
             if (protect < 0.0f) protect = 0.0f;
             if (protect > 0.5f) protect = 0.5f;   /* RVC caps at 0.5 */
-            a++;
-        } else if (strcmp(argv[a], "--harmony") == 0) {
-            harmony = atoi(argv[a + 1]);
             a++;
         } else if (strcmp(argv[a], "--vibrato") == 0) {
             wubu_set_vibrato(atoi(argv[a + 1]));
@@ -792,8 +773,6 @@ int main(int argc, char **argv) {
          * sine. Leaving zeros here made the excitation drop out on unvoiced
          * frames = robotic consonants. */
         /* Snapshot the RAW f0 (with unvoiced zeros) BEFORE interpolation —
-         * the breath detector and harmony anchor need the TRUE voicing
-         * boundary, not the interpolated contour (which is voiced everywhere
          * and would hide real breath pauses). */
         f0_raw = (float *)malloc((size_t)(n_f0 + 1) * sizeof(float));
         if (f0_raw) memcpy(f0_raw, f0, (size_t)n_f0 * sizeof(float));
@@ -963,32 +942,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* 5c. harmony detection — dual fundamental (polyphonic) pitch.
-     * Runs on the 16k PCM with the f0 contour as the continuity anchor.
-     * Produces per-frame harmony_f0[] (Hz, 0 = monophonic) + gain[] used
-     * by the generator's sine excitation to render both tones. */
-    float *harmony_f0 = NULL, *harmony_gain = NULL;
-    int n_harmony = 0;
-    if (harmony && n_f0_2 > 0) {
-        harmony_f0 = (float *)calloc((size_t)(n_f0_2 + 2), sizeof(float));
-        harmony_gain = (float *)calloc((size_t)(n_f0_2 + 2), sizeof(float));
-        if (harmony_f0 && harmony_gain) {
-            t0 = clock();
-            int hg = wubu_harmony_detect(pcm16, n16, 16000, nsff0, n_f0_2,
-                                         NULL, harmony_f0, harmony_gain,
-                                         n_f0_2, 1024, 160, 50.0f, 1100.0f);
-            n_harmony = hg;
-            if (hg > 0) {
-                int hc = 0; double hs = 0;
-                for (int j = 0; j < hg; j++) if (harmony_f0[j] > 0) { hc++; hs += harmony_f0[j]; }
-                printf("[5c] harmony: %d/%d frames dual-fundamental (avg %.1f Hz), %.2f s\n",
-                       hc, hg, hc ? hs / hc : 0.0,
-                       (double)(clock() - t0) / CLOCKS_PER_SEC);
-            } else {
-                printf("[5c] harmony: detector returned %d (disabled)\n", hg);
-            }
-        }
-    }
 
     /* 6. real synth */
     float *out_audio = NULL;
@@ -1015,7 +968,7 @@ int main(int argc, char **argv) {
         memset(&ctx, 0, sizeof(ctx));
         ctx.pcm16 = pcm16; ctx.n16 = n16;
         ctx.f0_coarse = f0_coarse; ctx.nsff0 = nsff0; ctx.n_f0 = n_f0_2;
-        ctx.harmony_f0 = harmony_f0; ctx.harmony_gain = harmony_gain; ctx.n_harmony = n_harmony;
+        
         ctx.uv_mask = uv_mask; ctx.n_uv = n_uv;
         ctx.breath_gain = breath_gain; ctx.n_breath = n_breath;
         ctx.hb = &hb; ctx.rvc_ver = rvc_ver; ctx.content_dim = content_dim;
@@ -1133,7 +1086,7 @@ int main(int argc, char **argv) {
     n_out = wubu_rvc_synthesize_real(rvc->model, cmaj, n_frames, content_dim,
                                      f0_coarse, nsff0, speaker_id, noise_scale,
                                      out_audio, max_audio, use_snake,
-                                     harmony_f0, harmony_gain, uv_mask, breath_gain);
+                                     uv_mask, breath_gain);
     synth_s = (double)(clock() - t0) / CLOCKS_PER_SEC;
     if (n_out <= 0) die("synth failed");
 
@@ -1155,7 +1108,7 @@ int main(int argc, char **argv) {
         n_out = wubu_rvc_synthesize_real(rvc->model, cmaj, n_frames, content_dim,
                                          f0_coarse, nsff0, speaker_id, noise_scale,
                                          out_audio, max_audio, use_snake,
-                                         harmony_f0, harmony_gain, uv_mask, breath_gain);
+                                         uv_mask, breath_gain);
         synth_s = (double)(clock() - t0) / CLOCKS_PER_SEC;
         if (n_out <= 0) die("synth failed (LeakyReLU fallback)");
     }
@@ -1298,7 +1251,7 @@ int main(int argc, char **argv) {
            (double)n_out / sr_out);
 
     free(pcm16); free(f0_coarse); free(nsff0); free(out_audio);
-    free(harmony_f0); free(harmony_gain); free(uv_mask); free(breath_gain);
+    free(uv_mask); free(breath_gain);
     free(f0_raw);
     free(audio);
     wubu_hubert_free(&hb);

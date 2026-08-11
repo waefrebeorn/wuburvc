@@ -1305,8 +1305,7 @@ int wubu_generator_nsf(WuBuRVCModel *model,
                        float *out, int max_samples,
                        int inject_noise,
                        int use_snake,
-                       const float *harmony_f0, const float *harmony_gain,
-                       const float *uv_mask, const float *breath_gain)  /* BigVGAN Snake activation in MRF blocks */
+                       const float *uv_mask, const float *breath_gain)
 {
     const int profiling = getenv("WUBU_TIME_STAGES") != NULL;
     double t_convT = 0.0, t_mrf = 0.0, t_noise = 0.0, t_other = 0.0;
@@ -1414,14 +1413,6 @@ int wubu_generator_nsf(WuBuRVCModel *model,
      *   rad += pad(rad_acc)                        # rad[t] += carry[t-1]
      *   sine = sin(2*pi * rad)                     # rad IS the phase (no cumsum)
      *
-     * HARMONY: when harmony_f0 is present, a SECOND sine at the harmony
-     * fundamental is generated with the same phase-carry math and added
-     * (weighted by harmony_gain) so the excitation is polyphonic. The
-     * generator's learned resblocks then render both tones — the model was
-     * trained on the full harmonic structure, so injecting the second
-     * fundamental into the source lets it synthesize the harmony without
-     * retraining. Only frames with harmony_f0>0 are affected; the phase
-     * accumulator runs continuously so notes don't click.
      */
     const RVCTensor *lin_w = T(model, "dec.m_source.l_linear.weight");
     const RVCTensor *lin_b = T(model, "dec.m_source.l_linear.bias");
@@ -1436,17 +1427,12 @@ int wubu_generator_nsf(WuBuRVCModel *model,
 
         /* Step 1: rad = f0/sr per frame (NOT *arange(1,upp+1) yet) */
         float *rad = (float *)malloc((size_t)nF * sizeof(float));
-        float *hrad = harmony_f0 ? (float *)malloc((size_t)nF * sizeof(float)) : NULL;
-        if (!rad || (harmony_f0 && !hrad)) {
-            free(hrad); free(rad); free(sine); free(x); return -1;
+        if (!rad) {
+            free(rad); free(sine); free(x); return -1;
         }
         for (int j = 0; j < nF; j++) {
             float f0 = nsff0[j];
             rad[j] = (f0 > 0 ? f0 : 0.0f) / (float)sr;
-            if (hrad) {
-                float hf = (harmony_f0[j] > 0.0f) ? harmony_f0[j] : 0.0f;
-                hrad[j] = hf / (float)sr;
-            }
         }
 
         /* Step 2: carry[t] = fmod(rad[t]*upp + 0.5, 1.0) - 0.5
@@ -1454,12 +1440,10 @@ int wubu_generator_nsf(WuBuRVCModel *model,
         float *carry = (float *)malloc((size_t)nF * sizeof(float));
         float *rad_acc = (float *)malloc((size_t)nF * sizeof(float));
         float *shim_arr = (float *)malloc((size_t)nF * sizeof(float));
-        float *hcarry = hrad ? (float *)malloc((size_t)nF * sizeof(float)) : NULL;
-        float *hrad_acc = hrad ? (float *)malloc((size_t)nF * sizeof(float)) : NULL;
-        if (!carry || !rad_acc || !shim_arr || (hrad && (!hcarry || !hrad_acc))) {
-            free(hrad_acc); free(hcarry); free(shim_arr); free(carry); free(rad_acc); free(hrad); free(rad); free(sine); free(x); return -1;
+        if (!carry || !rad_acc || !shim_arr) {
+            free(shim_arr); free(carry); free(rad_acc); free(rad); free(sine); free(x); return -1;
         }
-        float accum = 0.0f, haccum = 0.0f;
+        float accum = 0.0f;
         /* Jitter/shimmer injection (Triple-DA gap 1.1, source-filter SOTA):
          * human voice has cycle-to-cycle period (jitter) and amplitude
          * (shimmer) variation; a pure sine has none → robotic timbre on
@@ -1480,12 +1464,6 @@ int wubu_generator_nsf(WuBuRVCModel *model,
             accum += rad2;
             rad_acc[t] = fmodf(accum, 1.0f);  /* cumulative carry, mod 1 */
             shim_arr[t] = shim;
-            if (hrad) {
-                hcarry[t] = hrad[t] * (float)ups_total;
-                float hrad2 = fmodf(hcarry[t] + 0.5f, 1.0f) - 0.5f;
-                haccum += hrad2;
-                hrad_acc[t] = fmodf(haccum, 1.0f);
-            }
         }
 
         /* Step 3: sine[j] = sin(2*pi * (rad[frame]*(u+1) + carry_prev)) * 0.1 * uv
@@ -1499,70 +1477,6 @@ int wubu_generator_nsf(WuBuRVCModel *model,
             int u = j % ups_total;   /* sample index within frame: 0..upp-1 */
             float phase = rad[fi] * (float)(u + 1);  /* f0/sr * (u+1) */
             if (fi > 0) phase += rad_acc[fi - 1];     /* add carry from prev frame */
-            /* Harmony: second sine at the harmony fundamental with its own
-             * phase-carry, blended by harmony_gain. Rendered even on
-             * frames the lead labels unvoiced — the harmony carries the
-             * polyphony the lead detector couldn't follow. */
-            float harm_phase = 0.0f;
-            float hg = 0.0f;
-            if (hrad && harmony_f0 && harmony_gain &&
-                harmony_f0[fi] > 0.0f) {
-                harm_phase = hrad[fi] * (float)(u + 1);
-                if (fi > 0) harm_phase += hrad_acc[fi - 1];
-                hg = harmony_gain[fi];
-                if (hg < 0.0f) hg = 0.0f;
-                if (hg > 1.0f) hg = 1.0f;
-            }
-            /* Gate the sin/tanh on fast-math like every other stage: in
-             * default mode (fast_math=0) the sine must be libm sinf/tanhf
-             * so CPU == VK == PyTorch reference. The un-gated folded poly
-             * was a 0.0238 maxdiff on the sine dump (CPU vs VK corr 0.9944
-             * instead of 1.0). */
-            float s = (wubu_get_fast_math() ? wubu_sinf_folded(2.0f * (float)M_PI * phase)
-                                            : sinf(2.0f * (float)M_PI * phase)) * 0.1f;  /* sine_amp = 0.1 */
-            /* Shimmer (Triple-DA gap 1.1): per-frame amplitude modulation
-             * ±2% on voiced frames — the natural amplitude variation a
-             * pure sine lacks. shim_arr is 1.0 on unvoiced/silence so the
-             * breath/frication noise branch is untouched. */
-            if (shim_arr && shim_arr[fi] != 1.0f) s *= shim_arr[fi];
-            if (hg > 0.0f) {
-                float hs = (wubu_get_fast_math() ? wubu_sinf_folded(2.0f * (float)M_PI * harm_phase)
-                                                 : sinf(2.0f * (float)M_PI * harm_phase)) * 0.1f;
-                /* blend the harmony at hg of the lead's amplitude; the
-                 * sum stays in [-0.2, 0.2] pre-tanh so l_linear + tanh
-                 * handles it like a louder source */
-                s += hs * hg;
-            }
-            float sv = (nsff0[fi] > 0) ? 1.0f : 0.0f;  /* uv mask */
-            /* Consonant fix (source-filter SOTA): when a spectral-flatness
-             * uv mask is provided, use IT for the voiced/unvoiced decision
-             * instead of nsff0>0. RVC's get_f0 interpolates f0 through
-             * unvoiced holes, so nsff0 is ~always > 0 and the legacy mask
-             * labels EVERYTHING voiced — unvoiced consonants then get a
-             * sine buzz instead of the noise excitation the vocoder was
-             * trained on. With the flatness mask, unvoiced frames (s/sh/f,
-             * plosives, breath) gate the sine OFF and the noise_amp branch
-             * (0.0333 Gaussian) carries the frication. */
-            if (uv_mask) {
-                float uvj = uv_mask[fi];
-                /* Confidence-graded voicing (Triple-DA detection fix):
-                 * uv_mask is now 0..1 (HNR+flatness confidence, temporal-
-                 * smoothed), NOT binary. Use it directly as the sine/noise
-                 * blend so breathy onsets cross-fade instead of clicking.
-                 * Clamp tiny values to exact 0 for parity with hard cases. */
-                sv = (uvj > 0.02f) ? uvj : 0.0f;
-            }
-            /* Phase 4 improvement: noise injection in NSF sine generation.
-             * PyTorch SineGen (models.py:340) adds Gaussian noise to BOTH:
-             *   noise_amp = uv * noise_std + (1 - uv) * sine_amp / 3
-             *            = uv * 0.003 + (1 - uv) * 0.0333
-             *   noise = noise_amp * torch.randn_like(sine_waves)
-             *   sine_waves = sine_waves * uv + noise
-             * So VOICED frames get tiny 0.003 Gaussian dither (kills the
-             * 'pure sine' metallic/robotic tone) and UNVOICED frames get
-             * 0.0333 Gaussian breath texture. For parity mode
-             * (randn_scale=0 / inject_noise=0) noise is suppressed. */
-            float noise_amp = inject_noise ? (sv * 0.003f + (1.0f - sv) * 0.1f / 3.0f) : 0.0f;
             /* Breath realism gate (wubu_breath, knowledge/BREATH_REALISM_RESEARCH.md):
              * RVC training drops breaths (issue #65) so the model renders
              * nothing where the source inhales; the flatness uv mask fires
@@ -1600,7 +1514,6 @@ int wubu_generator_nsf(WuBuRVCModel *model,
                                             : tanhf(linw * sw + linb));  /* l_linear + tanh */
         }
         free(carry); free(rad_acc); free(rad); free(shim_arr);
-        free(hcarry); free(hrad_acc); free(hrad);
     }
     if (getenv("WUBU_RVC_DUMP")) {
         fprintf(stderr, "[dump] about to write c_gen_sine.npy (%d samples) nF=%d ups_total=%d f0[0]=%.3f f0[1]=%.3f f0[nF-1]=%.3f\n",
@@ -1916,7 +1829,6 @@ int wubu_rvc_synthesize_real(WuBuRVCModel *model,
                              int sid, float randn_scale,
                              float *out_audio, int max_samples,
                              int use_snake,
-                             const float *harmony_f0, const float *harmony_gain,
                              const float *uv_mask, const float *breath_gain) {
     if (!model || !content || !out_audio || n_frames < 1) return -1;
 
@@ -2003,7 +1915,7 @@ int wubu_rvc_synthesize_real(WuBuRVCModel *model,
      * function (0.1 * sin^2 term) compensates for this. */
     int n_out = wubu_generator_nsf(model, z, n_frames, inter, nsff0, g,
                                    out_audio, max_samples, randn_scale > 0.0f, use_snake,
-                                   harmony_f0, harmony_gain, uv_mask, breath_gain);
+                                   uv_mask, breath_gain);
 
     free(m); free(logs); free(x_mask); free(z_p); free(z);
     return n_out;
@@ -2089,7 +2001,7 @@ int wubu_generator_nsf_cuda(WuBuRVCModel *model,
     return wubu_generator_nsf(model, z, n_frames, inter_channels,
                               nsff0, g, out_audio, max_samples,
                               inject_noise, use_snake,
-                              NULL, NULL, NULL, NULL);
+                              NULL, NULL);
 }
 #endif /* !WUBU_LINK_CUDA */
 
@@ -2107,7 +2019,6 @@ int wubu_rvc_synthesize_real_vk(WuBuRVCModel *model,
                                 int sid, float randn_scale,
                                 float *out_audio, int max_samples,
                                 int use_snake,
-                                const float *harmony_f0, const float *harmony_gain,
                                 const float *uv_mask, const float *breath_gain) {
     if (!model || !content || !out_audio || n_frames < 1) return -1;
     const RVCTensor *emb_g = T(model, "emb_g.weight");
@@ -2156,16 +2067,16 @@ int wubu_rvc_synthesize_real_vk(WuBuRVCModel *model,
         free(m); free(logs); free(x_mask); free(z_p); free(z); return -1;
     }
     pthread_mutex_lock(&g_vk_mu);
-    if (!g_vk) g_vk = wubu_vk_create();
-    if (getenv("WUBU_VK_DUMP")) {
-        fprintf(stderr, "[vkg] after create g_vk=%p\n", (void*)g_vk);
-    }
-    int n_out = -1;
-    if (g_vk)
-        n_out = wubu_vk_generator_nsf(g_vk, model, z, n_frames, inter, nsff0, g,
-                                      out_audio, max_samples,
-                                      randn_scale > 0.0f, use_snake,
-                                      harmony_f0, harmony_gain, uv_mask, breath_gain);
+        if (!g_vk) g_vk = wubu_vk_create();
+        if (getenv("WUBU_VK_DUMP")) {
+            fprintf(stderr, "[vkg] after create g_vk=%p\n", (void*)g_vk);
+        }
+        int n_out = -1;
+        if (g_vk)
+            n_out = wubu_vk_generator_nsf(g_vk, model, z, n_frames, inter, nsff0, g,
+                                          out_audio, max_samples,
+                                          randn_scale > 0.0f, use_snake,
+                                          uv_mask, breath_gain);
     pthread_mutex_unlock(&g_vk_mu);
     free(m); free(logs); free(x_mask); free(z_p); free(z);
     return n_out;

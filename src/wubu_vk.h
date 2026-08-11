@@ -60,7 +60,7 @@ int wubu_vk_generator_nsf(WuBuVk *vk, WuBuRVCModel *model,
                           const float *nsff0, const float *g,
                           float *out_audio, int max_samples,
                           int inject_noise, int use_snake,
-                          const float *harmony_f0, const float *harmony_gain,
+                          
                           const float *uv_mask, const float *breath_gain);
 
 /* ── training backward ops (synchronous, host buffers) ──

@@ -31,6 +31,7 @@
 #include "wubu_rmvpe.h"
 #include "wubu_audioio.h"
 #include "wubu_autokey.h"
+#include "wubu_octave.h"
 #include "wubu_math.h"
 #include "wubu_pitch.h"
 #include <stdio.h>
@@ -357,7 +358,10 @@ int main(int argc, char **argv) {
                 "         --mode M      : 'quality' (default, reference + protect/index/de-ess) or 'speed'\n"
                 "                        (real-time: ctx 0.4 + conv tile 2048, ~1 LSB diff)\n"
                 "         --xfade F     : crossfade overlap in seconds (default 0.10)\n"
-                "         --jobs N      : parallel chunk workers (default 4)\n",
+                "         --jobs N      : parallel chunk workers (default 4)\n"
+                "         --voice-type T: model register profile: bass|baritone|tenor|alto|soprano\n"
+                "                        (default auto: infer from input; keeps the voice in its\n"
+                "                        modal register — no falsetto from a wrong octave)\n",
                 argv[0]);
         return 1;
     }
@@ -397,6 +401,7 @@ int main(int argc, char **argv) {
     int breath = 1;           /* --breath 0/1: breath-existence detection + noise gate/inject */
     float breath_gain_scale = 1.0f; /* --breath-gain: multiplier for breath noise injection */
     int autokey_probe = 0;    /* --autokey N: auto key adaptation (N = probe secs) */
+    WuBuVoiceType voice_type = WUBU_VOICE_AUTO; /* --voice-type: model register profile */
     float chunk_secs = 3.0f;  /* --chunk F: chunked inference (3s default; 0 = whole-track) */
     float ctx_secs = 0.72f;   /* --ctx F: HuBERT context window in seconds
                                * (0.72 default = RVC reference quality,
@@ -485,6 +490,14 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[a], "--autokey") == 0) {
             autokey_probe = atoi(argv[a + 1]);
             if (autokey_probe < 0) autokey_probe = 0;
+            a++;
+        } else if (strcmp(argv[a], "--voice-type") == 0) {
+            if (strcmp(argv[a + 1], "bass") == 0) voice_type = WUBU_VOICE_BASS;
+            else if (strcmp(argv[a + 1], "baritone") == 0) voice_type = WUBU_VOICE_BARITONE;
+            else if (strcmp(argv[a + 1], "tenor") == 0) voice_type = WUBU_VOICE_TENOR;
+            else if (strcmp(argv[a + 1], "alto") == 0) voice_type = WUBU_VOICE_ALTO;
+            else if (strcmp(argv[a + 1], "soprano") == 0) voice_type = WUBU_VOICE_SOPRANO;
+            else voice_type = WUBU_VOICE_AUTO;
             a++;
         } else if (strcmp(argv[a], "--chunk") == 0) {
             chunk_secs = (float)atof(argv[a + 1]);
@@ -843,8 +856,38 @@ int main(int argc, char **argv) {
         n_f0_2 = n_f0;
     }
 
-    /* 5b. auto key adaptation — feed the model an f0 in its conditioned
-     * range, then restore the output to the input's key (phase vocoder). */
+    /* 5b. music-theory octave/register adaptation — place the melody in the
+     * model's modal register so it never sings falsetto from a WRONG octave.
+     * The chosen shift is always an integer multiple of 12, so pitch class,
+     * key, and melodic contour are preserved exactly (octave equivalence).
+     * If --voice-type is given, use that profile; else infer from the
+     * model's trained pitch mean (or default baritone for male cover models). */
+    float octave_shift = 0.0f;
+    if (n_f0_2 > 0 && (voice_type != WUBU_VOICE_AUTO || autokey_probe > 0)) {
+        WuBuVoiceProfile vp;
+        if (voice_type == WUBU_VOICE_AUTO) {
+            /* Auto: default to baritone — the dominant male cover-model
+             * register (Cleveland, Peter, etc.). For accuracy pass
+             * --voice-type explicitly. */
+            vp = wubu_voice_profile(WUBU_VOICE_BARITONE);
+        } else {
+            vp = wubu_voice_profile(voice_type);
+        }
+        WuBuOctaveResult ores;
+        octave_shift = (float)wubu_octave_plan(&vp, nsff0, n_f0_2, &ores);
+        printf("[5b] octave: key %s | register shift %+.0f st | modal %.0f%% "
+               "falsetto %.0f%% (%d peak frames)\n",
+               ores.key_name, octave_shift, ores.modal_frac * 100,
+               ores.falsetto_frac * 100, ores.n_falsetto_frames);
+        if (fabsf(octave_shift) > 0.01f) {
+            float ogain = powf(2.0f, octave_shift / 12.0f);
+            for (int i = 0; i < n_f0_2; i++) nsff0[i] *= ogain;
+            wubu_f0_to_coarse(nsff0, n_f0_2, 50.0f, 1100.0f, f0_coarse, nsff0);
+        }
+    }
+
+    /* 5b1. fine key calibration (autokey) — residual cents-level drift on
+     * top of the octave decision; only runs with --autokey N. */
     if (autokey_probe > 0 && n_f0_2 > 0) {
         float cached_mean = 0, cached_drift = 0;
         float cached_shift = wubu_autokey_load(model_dir, &cached_mean, &cached_drift);
@@ -1209,13 +1252,17 @@ int main(int argc, char **argv) {
     }
 
     /* Auto-key restore: the model was fed a shifted f0; pitch-shift the
-     * output back so the voice lands in the input's key. */
-    if (fabsf(autokey_shift) > 0.01f) {
+     * output back so the voice lands in the input's key. The octave
+     * (register) shift and any fine autokey shift are restored together. */
+    float total_shift = octave_shift + autokey_shift;
+    if (fabsf(total_shift) > 0.01f) {
         float *restored = (float *)malloc((size_t)n_out * sizeof(float));
         if (restored) {
-            wubu_pitch_shift(out_audio, n_out, sr_out, -autokey_shift, restored);
+            wubu_pitch_shift(out_audio, n_out, sr_out, -total_shift, restored);
             memcpy(out_audio, restored, (size_t)n_out * sizeof(float));
-            printf("     [autokey] restored output by %+.1f st\n", -autokey_shift);
+            printf("     [autokey] restored output by %+.1f st "
+                   "(octave %+.0f + fine %+.1f)\n",
+                   -total_shift, octave_shift, autokey_shift);
             free(restored);
         }
     }

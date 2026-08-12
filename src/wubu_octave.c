@@ -158,28 +158,34 @@ int wubu_octave_plan(const WuBuVoiceProfile *profile,
         int s = cands[ci];
         float gain = powf(2.0f, s / 12.0f);
 
-        /* Good (non-falsetto) register: [modal_lo, secondo_passaggio]. */
-        float good = frac_in_window(f0, n, gain,
-                                    profile->modal_lo, profile->secondo_passaggio);
+        /* Non-falsetto fraction: everything ≤ secondo passaggio is modal
+         * (chest/mix) — INCLUDING sub-modal (deep baritone) notes, which are
+         * acceptable. The boss's rule: falsetto is the sin; singing low is
+         * fine. So the dominant term is NO-FALSETTO, and falsetto is
+         * punished hard. */
+        float nofals = frac_in_window(f0, n, gain, 1e-3f,
+                                      profile->secondo_passaggio);
         /* Falsetto: strictly above secondo passaggio. */
         float fals = frac_in_window(f0, n, gain,
                                     profile->secondo_passaggio + 1.0f, 1e9f);
-        /* Too low: below modal_lo. */
+        /* Sub-modal (deep): below modal_lo — mild penalty only, a baritone
+         * singing low is far better than falsetto. */
         float sub = frac_in_window(f0, n, gain, 1e-3f, profile->modal_lo - 1.0f);
 
         /* Distance (in octaves) from the shifted center to the voice's
-         * preferred octave (tessitura_center). Prefer landing nearest it. */
+         * preferred octave (tessitura_center) — tiebreak among the
+         * non-falsetto candidates toward the natural register. */
         double shifted_center = in_center * gain;
         double oct_dist = fabs(log2(shifted_center / profile->tessitura_center));
 
-        /* Score: reward good, strongly punish falsetto, mildly punish
-         * too-low, and prefer the octave nearest the voice's preferred
-         * register (breaks ties toward the natural singing octave). */
-        double score = good * 3.0 - fals * 6.0 - sub * 2.0 - oct_dist;
+        /* Score: no-falsetto is the primary objective; falsetto is punished
+         * far harder than sub-modal. Sub-modal only matters when it would
+         * take us more than ~1 octave below the preferred register. */
+        double score = nofals * 5.0 - fals * 12.0 - sub * 0.5 - oct_dist * 0.5;
 
-        fprintf(stderr, "[octave] s=%+d: good %.0f%% fals %.0f%% sub %.0f%% "
+        fprintf(stderr, "[octave] s=%+d: nofals %.0f%% fals %.0f%% sub %.0f%% "
                         "oct_dist %.2f (score %.3f)\n",
-                s, good * 100, fals * 100, sub * 100, oct_dist, score);
+                s, nofals * 100, fals * 100, sub * 100, oct_dist, score);
 
         if (score > best_score) { best_score = score; best_shift = s; }
     }

@@ -1251,18 +1251,17 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Auto-key restore: the model was fed a shifted f0; pitch-shift the
-     * output back so the voice lands in the input's key. The octave
-     * (register) shift and any fine autokey shift are restored together. */
-    float total_shift = octave_shift + autokey_shift;
-    if (fabsf(total_shift) > 0.01f) {
+    /* Register restore: the octave shift is a REGISTER decision — the voice
+     * must STAY in the model's modal register (chest), so the output is NOT
+     * shifted back up into falsetto. Only the fine autokey drift correction
+     * (cents-level, if any) is restored to land on the input's key. */
+    if (fabsf(autokey_shift) > 0.01f) {
         float *restored = (float *)malloc((size_t)n_out * sizeof(float));
         if (restored) {
-            wubu_pitch_shift(out_audio, n_out, sr_out, -total_shift, restored);
+            wubu_pitch_shift(out_audio, n_out, sr_out, -autokey_shift, restored);
             memcpy(out_audio, restored, (size_t)n_out * sizeof(float));
-            printf("     [autokey] restored output by %+.1f st "
-                   "(octave %+.0f + fine %+.1f)\n",
-                   -total_shift, octave_shift, autokey_shift);
+            printf("     [autokey] restored fine drift by %+.1f st\n",
+                   -autokey_shift);
             free(restored);
         }
     }

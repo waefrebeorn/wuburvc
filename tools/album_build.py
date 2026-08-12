@@ -193,20 +193,16 @@ def build(proj_dir, lead_pat, out_name, voice=VOICE, harmony=1, vibrato=1, artga
     print(f"[2] converted ({os.path.basename(voice)}): {vocal}")
 
     # 3. mix with the Ardour recipe: lead +8.01 dB, others unity, pan pairs.
-    #    IMPORTANT: exclude BOTH channels of the original lead vocal stem —
-    #    the RVC voice REPLACES it. The lead match above only picks the _L.wav
-    #    channel, so naively keeping "everything != lead" would leave the
-    #    original _R.wav channel in the mix (the boss caught this: the
-    #    original voice was bleeding back in). Strip the _L/_R suffix to get
-    #    the stem base and drop every file of that track.
-    def _stem_base(p):
-        b = os.path.basename(p)
-        b = b[:-4] if b.endswith(".wav") else b
-        if b.endswith("_L"): return b[:-2]
-        if b.endswith("_R"): return b[:-2]
-        return b
-    lead_base = _stem_base(lead)
-    other = [s for s in stems if _stem_base(s) != lead_base]
+    #    IMPORTANT: exclude EVERY original vocal stem — lead, backing vocals,
+    #    and alternate takes (-2/-3). The RVC voice REPLACES all of them, so
+    #    mixing any raw dry vocal stem back in bleeds the original singer
+    #    through the track (the boss caught this: "every track still has the
+    #    original dry vocal inside"). Only the RVC-converted voice carries
+    #    vocals; everything else mixed is instrumentation.
+    def _is_vocal_stem(p):
+        low = os.path.basename(p).lower()
+        return "vocal" in low or "vox" in low or "voice" in low
+    other = [s for s in stems if not _is_vocal_stem(s)]
 
     # NOTE: the backing stems are NEVER transposed. The vocal is restored to
     # the original key inside the engine (wubu_rvc_cli.c [restore] step), so

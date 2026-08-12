@@ -11,6 +11,7 @@
 #include "wubu_rvc_f0.h"
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 #include <math.h>
 
 /* Insertion sort (small arrays). */
@@ -186,3 +187,86 @@ void wubu_f0_median_filter(float *f0, int n_frames, int radius) {
     memcpy(f0, tmp, (size_t)n_frames * sizeof(float));
     free(tmp);
 }
+
+/* ── Octave-error correction ──
+ * On low talking/rap, an autocorrelation pitch extractor (RMVPE / YIN) can
+ * lock onto the 2nd harmonic and report a fundamental an octave too high
+ * (e.g. true 196 Hz -> reported ~400 Hz). The model then sings those doubled
+ * values in falsetto — "unnecessary falsetto" during the lyrics that isn't
+ * in the source's true melody.
+ *
+ * This is a pitch-EXTRACTION error, not a register/harmony problem, so it is
+ * fixed at the source: for every voiced frame whose pitch sits above the
+ * model's secondo passaggio (the falsetto range), we re-measure the raw audio
+ * with normalized autocorrelation. If the autocorrelation's strongest
+ * fundamental is ~1/2 of the reported pitch (within tolerance), the report is
+ * confirmed as an octave double and we fold it back down to the true chest
+ * fundamental. Genuine high melody (autocorr agrees with the reported pitch)
+ * is left untouched — we never transpose anything.
+ *
+ * pcm16/sr are the mono audio the f0 was extracted from; hop is the f0 frame
+ * stride in samples (160 @16k = 100 fps). secondo_passaggio is the model's
+ * falsetto onset in Hz (e.g. baritone 330). */
+void wubu_f0_octave_correct(float *f0, int n_frames,
+                            const float *pcm16, int n16, int sr, int hop,
+                            float secondo_passaggio) {
+    if (!f0 || !pcm16 || n_frames <= 0 || sr <= 0 || hop <= 0) return;
+    if (secondo_passaggio <= 0) return;
+    const int win = sr / 10;                 /* ~100 ms window (reliable low-F0) */
+    const float fmin = 60.0f, fmax = 900.0f;
+    int tau_max = (int)(sr / fmin);
+    int tau_min = (int)(sr / fmax);
+    if (tau_min < 1) tau_min = 1;
+    float *xc = (float *)malloc((size_t)(tau_max + 1) * sizeof(float));
+    if (!xc) return;
+
+    for (int f = 0; f < n_frames; f++) {
+        float rep = f0[f];
+        /* only consider frames already in the falsetto range */
+        if (rep <= secondo_passaggio || rep < 2.0f * fmin) continue;
+        long off = (long)f * hop - win / 2;
+        if (off < 0) off = 0;
+        if (off + win > n16) off = n16 - win;
+        if (off < 0) continue;
+        const float *x = pcm16 + off;
+
+        /* normalized autocorrelation over the search range */
+        float e0 = 1e-9f;
+        for (int i = 0; i < win; i++) e0 += x[i] * x[i];
+        for (int tau = tau_min; tau <= tau_max; tau++) {
+            float num = 0.0f;
+            for (int i = 0; i < win - tau; i++)
+                num += x[i] * x[i + tau];
+            float a0 = 0.0f;
+            for (int i = tau; i < win; i++) a0 += x[i] * x[i];
+            float den = sqrtf(e0 * (a0 + 1e-9f));
+            xc[tau] = (den > 0) ? num / den : 0.0f;
+        }
+
+        /* Direct discriminator for octave doubling: a genuine high note has
+         * strong autocorrelation AT the reported pitch (the fundamental is
+         * really there). An octave-doubled report (2nd-harmonic lock) has
+         * WEAK correlation at the reported pitch but STRONG correlation at
+         * half of it (the true fundamental). So we compare the normalized
+         * autocorrelation at rep vs rep/2: fold only when the half-pitch
+         * correlation clearly dominates and the reported-pitch correlation
+         * is itself weak (not a genuine note). */
+        int tau_rep = (int)(sr / rep + 0.5f);
+        int tau_half = (int)(sr / (rep / 2.0f) + 0.5f);
+        if (tau_rep < tau_min || tau_rep > tau_max) continue;
+        if (tau_half < tau_min || tau_half > tau_max) continue;
+        float ac_rep = xc[tau_rep];
+        float ac_half = xc[tau_half];
+        /* fold when half is clearly stronger AND the reported pitch is a
+         * weak/absent fundamental AND the half pitch is itself a real pitch
+         * (strong correlation there). Requires a real chest fundamental. */
+        if (ac_half > ac_rep + 0.15f && ac_rep < 0.50f && ac_half > 0.30f) {
+            f0[f] = rep / 2.0f;   /* fold down to the true chest fundamental */
+            printf("[5c] octave-correct frame %d: %.0f Hz -> %.0f Hz "
+                   "(ac_rep %.2f, ac_half %.2f)\n",
+                   f, rep, rep / 2.0f, ac_rep, ac_half);
+        }
+    }
+    free(xc);
+}
+

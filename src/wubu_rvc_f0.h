@@ -46,6 +46,9 @@ int wubu_f0_to_coarse(const float *f0, int n_frames,
  * unvoiced so voicing decisions are not corrupted. radius must be odd >= 1.
  * Modifies f0 in place. */
 void wubu_f0_median_filter(float *f0, int n_frames, int radius);
+void wubu_f0_octave_correct(float *f0, int n_frames,
+                            const float *pcm16, int n16, int sr, int hop,
+                            float secondo_passaggio);
 
 #ifdef __cplusplus
 }

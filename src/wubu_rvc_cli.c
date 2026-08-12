@@ -774,6 +774,19 @@ int main(int argc, char **argv) {
             printf("[5] yin f0 frames: %d\n", n_f0);
         }
         if (rm) wubu_rmvpe_free(rm);
+        /* ── Octave-error correction ──
+         * On low talking/rap, RMVPE can lock onto the 2nd harmonic and report
+         * an octave too high; the model then sings falsetto during the lyrics.
+         * Confirm each falsetto-range frame against autocorrelation of the raw
+         * audio and fold genuine 2nd-harmonic locks back down to the true chest
+         * fundamental. Uses the voice-type profile's secondo passaggio as the
+         * falsetto onset (default baritone 330 Hz for AUTO). */
+        {
+            WuBuVoiceProfile vp = wubu_voice_profile(
+                voice_type == WUBU_VOICE_AUTO ? WUBU_VOICE_BARITONE : voice_type);
+            wubu_f0_octave_correct(f0, n_f0, pcm16, n16, 16000, 160,
+                                   vp.secondo_passaggio);
+        }
         /* ── RVC-exact: interpolate f0 through unvoiced holes ──
          * The original pipeline's get_f0 does:
          *   uv = f0 == 0

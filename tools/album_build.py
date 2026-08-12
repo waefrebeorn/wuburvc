@@ -192,8 +192,27 @@ def build(proj_dir, lead_pat, out_name, voice=VOICE, harmony=1, vibrato=1, artga
         return 1
     print(f"[2] converted ({os.path.basename(voice)}): {vocal}")
 
-    # 3. mix with the Ardour recipe: lead +8.01 dB, others unity, pan pairs
-    other = [s for s in stems if s != lead]
+    # 3. mix with the Ardour recipe: lead +8.01 dB, others unity, pan pairs.
+    #    IMPORTANT: exclude BOTH channels of the original lead vocal stem —
+    #    the RVC voice REPLACES it. The lead match above only picks the _L.wav
+    #    channel, so naively keeping "everything != lead" would leave the
+    #    original _R.wav channel in the mix (the boss caught this: the
+    #    original voice was bleeding back in). Strip the _L/_R suffix to get
+    #    the stem base and drop every file of that track.
+    def _stem_base(p):
+        b = os.path.basename(p)
+        b = b[:-4] if b.endswith(".wav") else b
+        if b.endswith("_L"): return b[:-2]
+        if b.endswith("_R"): return b[:-2]
+        return b
+    lead_base = _stem_base(lead)
+    other = [s for s in stems if _stem_base(s) != lead_base]
+
+    # NOTE: the backing stems are NEVER transposed. The vocal is restored to
+    # the original key inside the engine (wubu_rvc_cli.c [restore] step), so
+    # the voice sits in tune with the music as-is. Do NOT re-add a
+    # "whole-song transpose" here — the boss's rule: keep the music untouched.
+
     cmd = [MIX, os.path.join(OUT, f"{out_name}_mix.wav"), "48000",
            f"{vocal}:{VOCAL_GAIN}:0"]
     for s in other:
@@ -202,7 +221,8 @@ def build(proj_dir, lead_pat, out_name, voice=VOICE, harmony=1, vibrato=1, artga
         cmd.append(f"{s}:1.0:{pan}")
     if not run(cmd):
         return 1
-    print(f"[3] mixed (vocal +{20 * math.log10(VOCAL_GAIN):.1f} dB): {out_name}_mix.wav")
+    print(f"[3] mixed (vocal +{20 * math.log10(VOCAL_GAIN):.1f} dB): {out_name}_mix.wav "
+          f"[{len(other)} stems, original vocal excluded]")
 
     # 4. MASTERING: normalize to -18 dBFS RMS extended-LTS (Ardour export spec)
     mix_path = os.path.join(OUT, f"{out_name}_mix.wav")

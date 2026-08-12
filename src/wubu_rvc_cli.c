@@ -875,15 +875,15 @@ int main(int argc, char **argv) {
         }
         WuBuOctaveResult ores;
         octave_shift = (float)wubu_octave_plan(&vp, nsff0, n_f0_2, &ores);
-        printf("[5b] octave: key %s | register shift %+.0f st | modal %.0f%% "
-               "falsetto %.0f%% (%d peak frames)\n",
-               ores.key_name, octave_shift, ores.modal_frac * 100,
+        printf("[5b] octave: key %s | natural-pitch render | modal %.0f%% "
+               "falsetto %.0f%% (%d peak frames) — DIAGNOSTIC ONLY, "
+               "no semitone change applied\n",
+               ores.key_name, ores.modal_frac * 100,
                ores.falsetto_frac * 100, ores.n_falsetto_frames);
-        if (fabsf(octave_shift) > 0.01f) {
-            float ogain = powf(2.0f, octave_shift / 12.0f);
-            for (int i = 0; i < n_f0_2; i++) nsff0[i] *= ogain;
-            wubu_f0_to_coarse(nsff0, n_f0_2, 50.0f, 1100.0f, f0_coarse, nsff0);
-        }
+        /* The boss's call (2026-08-11): NO semitone shifting. The "falsetto"
+         * was a harmony/alignment problem between the two voices, not a
+         * register problem. Render at the input's natural pitch. The planner
+         * above still runs for diagnostics only. */
     }
 
     /* 5b1. fine key calibration (autokey) — residual cents-level drift on
@@ -911,11 +911,10 @@ int main(int argc, char **argv) {
             }
         }
         if (fabsf(autokey_shift) > 0.01f) {
-            float gain = powf(2.0f, autokey_shift / 12.0f);
-            for (int i = 0; i < n_f0_2; i++) nsff0[i] *= gain;
-            wubu_f0_to_coarse(nsff0, n_f0_2, 50.0f, 1100.0f, f0_coarse, nsff0);
-            printf("[5b] autokey: feeding f0 %+.1f st (will restore output)\n",
-                   autokey_shift);
+            /* Diagnostic only — see the octave block note. No semitone change
+             * is applied to the f0; the vocal is rendered at natural pitch. */
+            printf("[5b] autokey: fine drift %+.1f st detected — DIAGNOSTIC "
+                   "ONLY, not applied\n", autokey_shift);
         }
     }
     free(f0);
@@ -1251,20 +1250,10 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Register restore: the octave shift is a REGISTER decision — the voice
-     * must STAY in the model's modal register (chest), so the output is NOT
-     * shifted back up into falsetto. Only the fine autokey drift correction
-     * (cents-level, if any) is restored to land on the input's key. */
-    if (fabsf(autokey_shift) > 0.01f) {
-        float *restored = (float *)malloc((size_t)n_out * sizeof(float));
-        if (restored) {
-            wubu_pitch_shift(out_audio, n_out, sr_out, -autokey_shift, restored);
-            memcpy(out_audio, restored, (size_t)n_out * sizeof(float));
-            printf("     [autokey] restored fine drift by %+.1f st\n",
-                   -autokey_shift);
-            free(restored);
-        }
-    }
+    /* Register/key restore — REMOVED by the boss's call (2026-08-11): no
+     * semitone shifting at all. The octave and autokey shifts above are
+     * diagnostic-only and never applied, so the output is already at the
+     * input's natural pitch. There is nothing to restore. */
 
     /* Final RMS normalization — ensures consistent output level across
      * all voices. Different models (Cleveland 32k, SpongeBob 48k, etc.)

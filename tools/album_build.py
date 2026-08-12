@@ -188,7 +188,7 @@ def build(proj_dir, lead_pat, out_name, voice=VOICE, harmony=1, vibrato=1, artga
                 "--f0smooth", str(float(f0smooth)),
                 "--vibrato", str(int(vibrato)),
                 "--consonant", str(int(consonant)), "--breath", "1", "--artgate", str(float(artgate)),
-                "--auto-index-rate"]):
+                "--auto-index-rate", "--vk"]):
         return 1
     print(f"[2] converted ({os.path.basename(voice)}): {vocal}")
 

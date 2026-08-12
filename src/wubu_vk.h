@@ -52,8 +52,7 @@ int wubu_vk_convt1d(WuBuVk *vk,
 /* Full GeneratorNSF on Vulkan — mirrors wubu_generator_nsf_cuda (flow stays
  * on the CPU; conv_pre, cond, sine, upsample blocks + noise convs + MRF,
  * conv_post run on the GPU). Returns the sample count or -1.
- * The trailing quality arrays mirror wubu_generator_nsf: harmony_f0 /
- * harmony_gain (dual-fundamental sine injection), uv_mask (confidence-graded
+ * The trailing quality arrays mirror wubu_generator_nsf: uv_mask (confidence-graded
  * voicing 0..1), breath_gain (breath-existence gate). NULL = legacy. */
 int wubu_vk_generator_nsf(WuBuVk *vk, WuBuRVCModel *model,
                           const float *z, int nF, int inter_channels,

@@ -1477,6 +1477,17 @@ int wubu_generator_nsf(WuBuRVCModel *model,
             int u = j % ups_total;   /* sample index within frame: 0..upp-1 */
             float phase = rad[fi] * (float)(u + 1);  /* f0/sr * (u+1) */
             if (fi > 0) phase += rad_acc[fi - 1];     /* add carry from prev frame */
+            /* Sine excitation (pure fundamental) and uv mask — no harmony
+             * (removed per refactor). s = sin(2π·phase)·0.1 as in PyTorch
+             * SineGen; sv = voicing gate (uv_mask if given, else nsff0>0). */
+            float s = sinf(2.0f * (float)M_PI * phase) * 0.1f;
+            if (shim_arr && shim_arr[fi] != 1.0f) s *= shim_arr[fi];
+            float sv = (nsff0[fi] > 0) ? 1.0f : 0.0f;  /* uv mask */
+            if (uv_mask) {
+                float uvj = uv_mask[fi];
+                sv = (uvj > 0.02f) ? uvj : 0.0f;
+            }
+            float noise_amp = inject_noise ? (sv * 0.003f + (1.0f - sv) * 0.1f / 3.0f) : 0.0f;
             /* Breath realism gate (wubu_breath, knowledge/BREATH_REALISM_RESEARCH.md):
              * RVC training drops breaths (issue #65) so the model renders
              * nothing where the source inhales; the flatness uv mask fires

@@ -67,7 +67,6 @@ int wubu_rvc_synthesize_real(WuBuRVCModel *model,
                              int sid, float randn_scale,
                              float *out_audio, int max_samples,
                              int use_snake,
-                             const float *harmony_f0, const float *harmony_gain,
                              const float *uv_mask, const float *breath_gain);
 
 /* GPU generator variant (wubu_rvc_cuda.cu): flow on CPU, GeneratorNSF on CUDA. */
@@ -80,15 +79,13 @@ int wubu_rvc_synthesize_real_cuda(WuBuRVCModel *model,
 
 /* Vulkan generator variant (wubu_vk.c): flow on CPU, GeneratorNSF via
  * Vulkan compute shaders (cross-vendor — NVIDIA/AMD/Intel). Quality arrays
- * mirror wubu_rvc_synthesize_real: harmony_f0/harmony_gain, uv_mask,
- * breath_gain (all NULLable). */
+ * mirror wubu_rvc_synthesize_real: uv_mask, breath_gain (all NULLable). */
 int wubu_rvc_synthesize_real_vk(WuBuRVCModel *model,
                                 const float *content, int n_frames, int content_dim,
                                 const int *f0_coarse, const float *nsff0,
                                 int sid, float randn_scale,
                                 float *out_audio, int max_samples,
                                 int use_snake,
-                                const float *harmony_f0, const float *harmony_gain,
                                 const float *uv_mask, const float *breath_gain);
 
 /* CUDA GeneratorNSF (defined in wubu_rvc_cuda.cu). */
@@ -115,11 +112,6 @@ int wubu_flow_reverse(WuBuRVCModel *model,
 /* ── GeneratorNSF (dec) with f0 sine excitation ──
  * z: [n_frames * inter_channels], nsff0: [n_frames] Hz.
  * out: audio samples at model sr (40000 for v2 Cartman).
- * harmony_f0/harmony_gain: optional SECOND fundamental (Hz, per frame) and
- * blend 0..1 for polyphonic harmony vocals. When harmony_f0[j] > 0 the sine
- * excitation carries BOTH the lead pitch and the harmony pitch (weighted by
- * harmony_gain), so the generator renders two simultaneous tones without
- * retraining. Pass NULL/0 to disable (monophonic = current behavior).
  * uv_mask: optional per-frame voiced/unvoiced mask (1=voiced, 0=unvoiced)
  * from spectral flatness (wubu_consonant_uv). When present, unvoiced frames
  * get NOISE excitation (sine gated off, breath/frication noise on) instead
@@ -136,7 +128,6 @@ int wubu_generator_nsf(WuBuRVCModel *model,
                        float *out, int max_samples,
                        int inject_noise,
                        int use_snake,
-                       const float *harmony_f0, const float *harmony_gain,
                        const float *uv_mask, const float *breath_gain);
 
 #ifdef __cplusplus

@@ -184,7 +184,7 @@ def build(proj_dir, lead_pat, out_name, voice=VOICE, harmony=1, vibrato=1, artga
                 "--model", voice, "--hubert", HUBERT,
                 "--jobs", "4", "--chunk", "3",
                 "--noise", "0.66666", "--autokey", "8",
-                "--f0smooth", str(float(f0smooth)), "--harmony", str(int(harmony)),
+                "--f0smooth", str(float(f0smooth)),
                 "--vibrato", str(int(vibrato)),
                 "--consonant", str(int(consonant)), "--breath", "1", "--artgate", str(float(artgate)),
                 "--auto-index-rate"]):

@@ -1278,7 +1278,6 @@ int wubu_vk_generator_nsf(WuBuVk *vk, WuBuRVCModel *model,
                           const float *nsff0, const float *g,
                           float *out_audio, int max_samples,
                           int inject_noise, int use_snake,
-                          const float *harmony_f0, const float *harmony_gain,
                           const float *uv_mask, const float *breath_gain) {
     if (getenv("WUBU_VK_DBG")) fprintf(stderr, "[vk-trace] wubu_vk_generator_nsf ENTER nF=%d vk=%p\n", nF, (void*)vk);
     (void)g;
@@ -1332,14 +1331,10 @@ int wubu_vk_generator_nsf(WuBuVk *vk, WuBuRVCModel *model,
     float *rad_acc = (float *)malloc((size_t)nF * sizeof(float));
     float *carry = (float *)malloc((size_t)nF * sizeof(float));
     float *shim_arr = (float *)malloc((size_t)nF * sizeof(float));
-    float *hrad = harmony_f0 ? (float *)malloc((size_t)nF * sizeof(float)) : NULL;
-    float *hcarry = hrad ? (float *)malloc((size_t)nF * sizeof(float)) : NULL;
-    float *hrad_acc = hrad ? (float *)malloc((size_t)nF * sizeof(float)) : NULL;
-    if (!sine || !rad || !rad_acc || !carry || !shim_arr ||
-        (harmony_f0 && (!hrad || !hcarry || !hrad_acc))) {
+    if (!sine || !rad || !rad_acc || !carry || !shim_arr) {
         if (getenv("WUBU_VK_DUMP")) fprintf(stderr, "[vkg] FAIL sine alloc\n");
         free(sine); free(rad); free(rad_acc); free(carry); free(shim_arr);
-        free(hrad); free(hcarry); free(hrad_acc); return -1;
+        return -1;
     }
 
     /* pool slots: 0 z, 1 x, 2 sine, 3 cur, 4 tmp(stage), 5 tmp2, 6 acc, 7 stage-preserve,
@@ -1479,16 +1474,12 @@ int wubu_vk_generator_nsf(WuBuVk *vk, WuBuRVCModel *model,
         for (int j = 0; j < nF; j++) {
             float f0 = nsff0[j];
             rad[j] = (f0 > 0 ? f0 : 0.0f) / (float)sr;
-            if (hrad) {
-                float hf = (harmony_f0[j] > 0.0f) ? harmony_f0[j] : 0.0f;
-                hrad[j] = hf / (float)sr;
-            }
         }
         /* Step 2: carry / rad_acc (with jitter+shimmer, gated by inject_noise
          * AND wubu_get_vibrato() so --vibrato 0 kills the added vibrato) */
         float jit_amp = (inject_noise && wubu_get_vibrato()) ? 0.005f : 0.0f;   /* ±0.5% period */
         float shim_amp = (inject_noise && wubu_get_vibrato()) ? 0.03f : 0.0f;   /* ±3% amplitude */
-        float accum = 0.0f, haccum = 0.0f;
+        float accum = 0.0f;
         for (int t = 0; t < nF; t++) {
             float jit = 0.0f, shim = 1.0f;
             if (jit_amp > 0.0f && nsff0[t] > 40.0f) {
@@ -1500,12 +1491,6 @@ int wubu_vk_generator_nsf(WuBuVk *vk, WuBuRVCModel *model,
             accum += rad2;
             rad_acc[t] = fmodf(accum, 1.0f);
             shim_arr[t] = shim;
-            if (hrad) {
-                hcarry[t] = hrad[t] * (float)ups_total;
-                float hrad2 = fmodf(hcarry[t] + 0.5f, 1.0f) - 0.5f;
-                haccum += hrad2;
-                hrad_acc[t] = fmodf(haccum, 1.0f);
-            }
         }
         /* Step 3: sine[j] = sin(2π·(rad[frame]·(u+1) + carry_prev)) · 0.1 · uv */
         for (int j = 0; j < nF * ups_total; j++) {
@@ -1514,23 +1499,8 @@ int wubu_vk_generator_nsf(WuBuVk *vk, WuBuRVCModel *model,
             int u = j % ups_total;
             float phase = rad[fi] * (float)(u + 1);
             if (fi > 0) phase += rad_acc[fi - 1];
-            /* Harmony: second sine at the harmony fundamental, blended by
-             * harmony_gain (same as CPU path). */
-            float harm_phase = 0.0f;
-            float hg = 0.0f;
-            if (hrad && harmony_f0 && harmony_gain && harmony_f0[fi] > 0.0f) {
-                harm_phase = hrad[fi] * (float)(u + 1);
-                if (fi > 0) harm_phase += hrad_acc[fi - 1];
-                hg = harmony_gain[fi];
-                if (hg < 0.0f) hg = 0.0f;
-                if (hg > 1.0f) hg = 1.0f;
-            }
             float s = sinf(2.0f * (float)M_PI * phase) * 0.1f;
             if (shim_arr && shim_arr[fi] != 1.0f) s *= shim_arr[fi];
-            if (hg > 0.0f) {
-                float hs = sinf(2.0f * (float)M_PI * harm_phase) * 0.1f;
-                s += hs * hg;
-            }
             float sv = (nsff0[fi] > 0) ? 1.0f : 0.0f;
             /* Confidence-graded voicing mask (0..1) replaces the hard uv */
             if (uv_mask) {
@@ -1566,7 +1536,6 @@ int wubu_vk_generator_nsf(WuBuVk *vk, WuBuRVCModel *model,
         upload(vk, 2, sine, sine_sz);
     }
     free(sine); free(rad); free(rad_acc); free(carry); free(shim_arr);
-    free(hrad); free(hcarry); free(hrad_acc);
 
     /* d_cur = d_x */
     rec_elt(vk, 3, 0, 1, 0, 1, (size_t)cur_ch * cur_n);
